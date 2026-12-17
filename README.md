@@ -1,2 +1,3 @@
-# wakestick
-Away-from-home page for the Wake stick
+# Wake stick
+
+The phone page asks for a password before it shows anything.
