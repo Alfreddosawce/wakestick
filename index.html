@@ -1,0 +1,172 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wake stick away</title>
+  <style>
+    body { font-family: sans-serif; margin: 0; background: #101418; color: #e8eef2; }
+    main { max-width: 28rem; margin: 0 auto; padding: 1.25rem; }
+    label { display: block; margin: 0.8rem 0 0.25rem; }
+    input, textarea { width: 100%; box-sizing: border-box; padding: 0.7rem; border-radius: 0.5rem;
+      border: 1px solid #31404a; background: #0c1014; color: inherit; }
+    textarea { min-height: 7rem; font-family: ui-monospace, monospace; }
+    button { display: block; width: 100%; margin-top: 0.6rem; padding: 0.85rem; border: 0;
+      border-radius: 0.6rem; font-size: 1rem; }
+    .arm { background: #7dcea0; }
+    .sleep { background: #f0c674; }
+    .go { background: #8ab4f8; }
+    .card { background: #182128; border-radius: 0.8rem; padding: 0.9rem; margin: 0.8rem 0; }
+    .muted { color: #9aabba; }
+    h1 { display: flex; align-items: center; gap: .6rem; }
+    .chip { display: inline-flex; align-items: center; padding: .18rem .55rem; border-radius: 999px;
+      font-size: .72rem; font-weight: 650; line-height: 1.3; }
+    .chip.local { color: #c8f6df; background: #143026; border: 1px solid #1f6b45; }
+    .chip.remote { color: #d6e9ff; background: #152433; border: 1px solid #2d5f8a; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Wake stick <span id="where" class="chip remote">Remote</span></h1>
+  <p class="muted">Use this page when you are away from home. At home, open the stick at http://192.168.4.44/ instead. The password and token stay in this browser.</p>
+  <div class="card" id="state">Not connected</div>
+  <label>Broker host</label>
+  <input id="host" value="b1f98a27.aka.us-east-1.emqxsl.com" autocapitalize="none">
+  <label>WebSocket port</label>
+  <input id="port" value="8084">
+  <label>Username</label>
+  <input id="user" autocapitalize="none">
+  <label>Password</label>
+  <input id="pass" type="password">
+  <label>Token</label>
+  <input id="token" autocapitalize="none">
+  <label>Topic</label>
+  <input id="topic" value="wakestick">
+  <button class="go" id="connect">Connect</button>
+  <button class="arm" id="arm">Arm</button>
+  <button id="disarm">Disarm</button>
+  <button class="sleep" id="sleep">Sleep computer</button>
+  <button id="once">Run once</button>
+  <label>Seconds between repeats</label>
+  <input id="interval" type="number" min="5" max="3600" value="45">
+  <label>Steps</label>
+  <textarea id="lines">key SPACE
+key BACKSPACE</textarea>
+  <button class="go" id="save">Save macro</button>
+</main>
+<script>
+const fields = ["host", "port", "user", "pass", "token", "topic", "interval", "lines"];
+for (const id of fields) {
+  const saved = localStorage.getItem("wakestick-" + id);
+  if (saved !== null && id !== "lines" && id !== "interval") document.getElementById(id).value = saved;
+  if (saved !== null && (id === "lines" || id === "interval")) document.getElementById(id).value = saved;
+}
+function remember() {
+  for (const id of fields) localStorage.setItem("wakestick-" + id, document.getElementById(id).value);
+}
+
+function remaining(value) {
+  const bytes = [];
+  do {
+    let digit = value % 128;
+    value = Math.floor(value / 128);
+    if (value > 0) digit |= 0x80;
+    bytes.push(digit);
+  } while (value > 0);
+  return bytes;
+}
+function utf8(text) {
+  const body = new TextEncoder().encode(text);
+  return [body.length >> 8, body.length & 0xff, ...body];
+}
+function packet(header, body) {
+  return new Uint8Array([header, ...remaining(body.length), ...body]);
+}
+function connectPacket(clientId, username, password) {
+  let flags = 0x02;
+  const payload = [...utf8(clientId)];
+  if (username) { flags |= 0x80; payload.push(...utf8(username)); }
+  if (password) { flags |= 0x40; payload.push(...utf8(password)); }
+  return packet(0x10, [...utf8("MQTT"), 4, flags, 0, 60, ...payload]);
+}
+function subscribePacket(topic) {
+  return packet(0x82, [0, 1, ...utf8(topic), 0]);
+}
+function publishPacket(topic, message) {
+  return packet(0x30, [...utf8(topic), ...new TextEncoder().encode(message)]);
+}
+function decodeRemaining(bytes, offset) {
+  let value = 0, multiplier = 1, index = offset, byte = 0;
+  do {
+    byte = bytes[index++];
+    value += (byte & 127) * multiplier;
+    multiplier *= 128;
+  } while (byte & 128);
+  return { value, next: index };
+}
+
+let socket = null;
+let stickBase = null;
+function topicBase() { return document.getElementById("topic").value.trim() || "wakestick"; }
+function command(cmd, extra) {
+  if (stickBase) {
+    const path = cmd === "macro" ? "/api/macro" : "/api/" + cmd;
+    const body = cmd === "macro" ? (extra || {}) : {};
+    fetch(stickBase + path, { method: "POST", mode: "no-cors", headers: { "Content-Type": "text/plain" }, body: JSON.stringify(body) });
+    return;
+  }
+  if (!socket || socket.readyState !== 1) { alert("Connect first"); return; }
+  const body = Object.assign({ token: document.getElementById("token").value.trim(), cmd }, extra || {});
+  socket.send(publishPacket(topicBase() + "/cmd", JSON.stringify(body)));
+}
+document.getElementById("state").textContent = "Away from the stick. Use Connect for the broker.";
+document.getElementById("connect").onclick = () => {
+  remember();
+  if (socket) socket.close();
+  const host = document.getElementById("host").value.trim();
+  const port = document.getElementById("port").value.trim() || "8084";
+  socket = new WebSocket("wss://" + host + ":" + port + "/mqtt", ["mqtt"]);
+  socket.binaryType = "arraybuffer";
+  socket.onopen = () => {
+    const id = "phone-" + Math.random().toString(16).slice(2);
+    socket.send(connectPacket(id, document.getElementById("user").value, document.getElementById("pass").value));
+  };
+  socket.onmessage = (event) => {
+    const bytes = new Uint8Array(event.data);
+    const kind = bytes[0] & 0xf0;
+    if (kind === 0x20) {
+      const code = bytes[3];
+      if (code !== 0) { document.getElementById("state").textContent = "Broker refused " + code; return; }
+      socket.send(subscribePacket(topicBase() + "/status"));
+      document.getElementById("state").textContent = "Connected";
+      return;
+    }
+    if (kind !== 0x30) return;
+    const length = decodeRemaining(bytes, 1);
+    const topicLength = (bytes[length.next] << 8) | bytes[length.next + 1];
+    const start = length.next + 2 + topicLength;
+    const message = new TextDecoder().decode(bytes.slice(start));
+    try {
+      const data = JSON.parse(message);
+      document.getElementById("state").textContent = (data.armed ? "Armed" : "Disarmed") + " \u00b7 every " + data.interval + "s";
+      if (data.lines) document.getElementById("lines").value = data.lines;
+      if (data.interval) document.getElementById("interval").value = data.interval;
+    } catch (error) {
+      document.getElementById("state").textContent = message;
+    }
+  };
+  socket.onerror = () => { document.getElementById("state").textContent = "Connection failed"; };
+  socket.onclose = () => { if (document.getElementById("state").textContent === "Connected") document.getElementById("state").textContent = "Disconnected"; };
+};
+setInterval(() => { if (socket && socket.readyState === 1) socket.send(new Uint8Array([0xc0, 0x00])); }, 30000);
+document.getElementById("arm").onclick = () => command("arm");
+document.getElementById("disarm").onclick = () => command("disarm");
+document.getElementById("sleep").onclick = () => command("sleep");
+document.getElementById("once").onclick = () => command("once");
+document.getElementById("save").onclick = () => command("macro", {
+  interval: Number(document.getElementById("interval").value),
+  lines: document.getElementById("lines").value
+});
+</script>
+</body>
+</html>
